@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>3D Micro-Binary 4-Lily Cascade</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; }
+    html, body { width: 100%; height: 100%; background: #000; overflow: hidden; touch-action: none; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <script>
+    (() => {
+      const cv = document.getElementById('c');
+      const cx = cv.getContext('2d', { alpha: false });
+      const FONT = "'JetBrains Mono','Fira Code',monospace";
+
+      let W = 800, H = 600, dpr = 1, sDpr = 1;
+      let t0 = 0, lt = 0, ready = false, queue = [];
+      let shoots = [], lilies = [], pollen = [], sparks = [], waves = [], digits = [];
+      const ptr = { x: -9e3, y: -9e3, vx: 0, vy: 0, active: false, t: 0 };
+
+      const S_SCH = [
+        [0.0, 1.4, 1.00, 0.56],
+        [3.4, 4.5, 0.64, 0.36],
+        [6.4, 7.5, 0.44, 0.16],
+        [9.4, 10.5, 0.24, 0.00]
+      ];
+      const L_SCH = {
+        3: [1.4, 3.4],
+        2: [4.5, 6.4],
+        1: [7.5, 9.4],
+        0: [10.5, 12.4]
+      };
+
+      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+      const easeIO = x => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+      const easeO = x => 1 - Math.pow(1 - x, 3);
+      const easeB = x => 1 + 1.68 * Math.pow(x - 1, 3) + 0.68 * Math.pow(x - 1, 2);
+
+      function makeGlow() {
+        const gCv = document.createElement('canvas');
+        gCv.width = gCv.height = 128;
+        const g = gCv.getContext('2d');
+        const gr = g.createRadialGradient(64, 64, 2, 64, 64, 64);
+        gr.addColorStop(0.0, 'rgba(234,255,123,0.55)');
+        gr.addColorStop(0.5, 'rgba(255,71,148,0.22)');
+        gr.addColorStop(1.0, 'rgba(0,0,0,0)');
+        g.fillStyle = gr;
+        g.fillRect(0, 0, 128, 128);
+        return gCv;
+      }
+      const glowSprite = makeGlow();
+
+      function bakeBinary(src, w, h, ox, oy, meta, pickDigits) {
+        const out = document.createElement('canvas');
+        out.width = Math.max(1, Math.ceil(w * sDpr));
+        out.height = Math.max(1, Math.ceil(h * sDpr));
+        const o = out.getContext('2d');
+        o.setTransform(sDpr, 0, 0, sDpr, 0, 0);
+
+        const data = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+        const sc = clamp(Math.min(W, H) / 420, 0.85, 1.2);
+        const stepX = 2.65 * sc;
+        const stepY = 3.15 * sc;
+        const fPx = (4.6 * sc).toFixed(1);
+
+        o.font = `900 ${fPx}px ${FONT}`;
+        o.textAlign = 'center';
+        o.textBaseline = 'middle';
+
+        const cols = Math.floor(w / stepX);
+        const rows = Math.floor(h / stepY);
+
+        for (let r = 0; r < rows; r++) {
+          const cy = (r + 0.5) * stepY;
+          const sy = clamp(Math.round(cy), 0, h - 1);
+          for (let c = 0; c < cols; c++) {
+            const cx0 = (c + 0.5) * stepX;
+            const sx = clamp(Math.round(cx0), 0, w - 1);
+            const idx = (sy * w + sx) * 4;
+            if (data[idx + 3] < 16) continue;
+            const R = data[idx], G = data[idx + 1], B = data[idx + 2];
+            if (R + G + B < 20) continue;
+
+            const bit = ((r + c) & 1) ? '1' : '0';
+            o.fillStyle = `rgb(${R},${G},${B})`;
+            o.fillText(bit, cx0, cy);
+
+            if (pickDigits && ((r * 5 + c) % 7 === 0)) {
+              digits.push({
+                ox: ox + cx0, oy: oy + cy, x: ox + cx0, y: oy + cy,
+                vx: 0, vy: 0, r: R, g: G, b: B, bit, ...meta, move: false
+              });
+            }
+          }
+        }
+        return out;
+      }
+
+      function curvePt(pts, t) {
+        const n = pts.length - 1, s = t * n, i = Math.min(n - 1, Math.floor(s)), u = s - i;
+        const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[Math.min(n, i + 1)], p3 = pts[Math.min(n, i + 2)];
+        const u2 = u * u, u3 = u2 * u;
+        return {
+          x: 0.5 * (2*p1.x + (-p0.x+p2.x)*u + (2*p0.x-5*p1.x+4*p2.x-p3.x)*u2 + (-p0.x+3*p1.x-3*p2.x+p3.x)*u3),
+          y: 0.5 * (2*p1.y + (-p0.y+p2.y)*u + (2*p0.y-5*p1.y+4*p2.y-p3.y)*u2 + (-p0.y+3*p1.y-3*p2.y+p3.y)*u3)
+        };
+      }
+
+      function paintShoot(g, fl, c0, sc, idx) {
+        const [f0, f1, f2, f3] = fl;
+        const main = [{ x: c0+18*sc, y: H*.99 }, { x: f3.x-6*sc, y: f3.y+30*sc }, { x: f2.x-16*sc, y: f2.y+18*sc }, { x: f0.x+26*sc, y: f0.y-78*sc }];
+        const left = [{ x: c0-4*sc, y: H*.96 }, { x: f3.x-42*sc, y: f3.y-45*sc }, { x: f1.x+12*sc, y: f1.y+10*sc }, { x: f1.x-36*sc, y: f1.y-122*sc }];
+
+        const stem = (pts, a, b, w1, w2) => {
+          for (let i = 0; i < 22; i++) {
+            const t0 = a + (b - a) * (i / 22), t1 = a + (b - a) * ((i + 1) / 22);
+            const A = curvePt(pts, t0), B = curvePt(pts, t1);
+            const w = w1 * (1 - t0) + w2 * t0;
+            g.lineCap = 'round';
+            g.strokeStyle = '#185430'; g.lineWidth = w * 1.15; g.beginPath(); g.moveTo(A.x, A.y); g.lineTo(B.x, B.y); g.stroke();
+            g.strokeStyle = '#48c277'; g.lineWidth = w * 0.68; g.beginPath(); g.moveTo(A.x, A.y); g.lineTo(B.x, B.y); g.stroke();
+            g.strokeStyle = '#b5f0a8'; g.lineWidth = Math.max(1.5, w * 0.26); g.beginPath(); g.moveTo(A.x - 2, A.y); g.lineTo(B.x - 2, B.y); g.stroke();
+          }
+        };
+
+        const leaf = (x1, y1, cx1, cy1, x2, y2, hw) => {
+          const gr = g.createLinearGradient(x1, y1, x2, y2);
+          gr.addColorStop(0.0, '#185430'); gr.addColorStop(0.5, '#38a864'); gr.addColorStop(1.0, '#8ce8a8');
+          g.fillStyle = gr;
+          g.beginPath();
+          g.moveTo(x1, y1);
+          g.quadraticCurveTo(cx1, cy1 - hw, x2, y2);
+          g.quadraticCurveTo(cx1, cy1 + hw, x1, y1);
+          g.fill();
+          g.strokeStyle = '#b5f0a8'; g.lineWidth = 2 * sc;
+          g.beginPath(); g.moveTo(x1, y1); g.quadraticCurveTo(cx1, cy1, x2, y2); g.stroke();
+        };
+
+        if (idx === 0) {
+          stem(main, 0, 0.36, 13*sc, 6*sc); stem(left, 0, 0.32, 10*sc, 5*sc);
+          leaf(f3.x-24*sc, f3.y+18*sc, f3.x-98*sc, f3.y-24*sc, f3.x-168*sc, f3.y-12*sc, 20*sc);
+          leaf(f3.x+8*sc, f3.y+52*sc, f3.x+76*sc, f3.y+72*sc, f3.x+134*sc, f3.y+112*sc, 17*sc);
+        } else if (idx === 1) {
+          stem(main, 0.33, 0.68, 13*sc, 6*sc);
+          leaf(f2.x+18*sc, f2.y-12*sc, f2.x+88*sc, f2.y-44*sc, f2.x+150*sc, f2.y-36*sc, 18*sc);
+        } else if (idx === 2) {
+          stem(left, 0.29, 1.0, 10*sc, 5*sc);
+          leaf(f1.x-8*sc, f1.y+42*sc, f1.x-84*sc, f1.y+54*sc, f1.x-146*sc, f1.y+84*sc, 18*sc);
+        } else {
+          stem(main, 0.65, 1.0, 13*sc, 6*sc);
+          leaf(f0.x-14*sc, f0.y-12*sc, f0.x-78*sc, f0.y-52*sc, f0.x-136*sc, f0.y-48*sc, 16*sc);
+        }
+      }
+
+      function paintPetals(g, f, innerOnly) {
+        g.save();
+        g.translate(f.x, f.y);
+        g.rotate(f.rot);
+        g.scale(f.tx, f.ty);
+        const R = f.r;
+
+        f.pt.forEach((p, i) => {
+          if (p.inn !== innerOnly) return;
+          const len = R * p.len, hw = R * p.wid, sh = p.sh;
+          g.save();
+          g.rotate(p.ang);
+
+          const top = [], bot = [];
+          for (let s = 0; s <= 30; s++) {
+            const u = s / 30;
+            const env = Math.pow(Math.sin(Math.pow(u, 0.7) * Math.PI), 0.66);
+            const wv = 1 + Math.sin(u * Math.PI * 6 + i) * 0.08 * Math.sin(u * Math.PI);
+            const sy = Math.pow(u, 2.15) * len * p.curl;
+            const x = u * len;
+            top.push({ x, y: sy + hw * env * wv });
+            bot.push({ x, y: sy - hw * env * wv });
+          }
+
+          g.beginPath();
+          g.moveTo(0, 0);
+          for (let s = 1; s <= 30; s++) g.lineTo(top[s].x, top[s].y);
+          for (let s = 29; s >= 1; s--) g.lineTo(bot[s].x, bot[s].y);
+          g.closePath();
+
+          const gr = g.createLinearGradient(0, 0, Math.max(1, len), 0);
+          gr.addColorStop(0.00, `rgb(${clamp(234*sh,0,255)|0},${clamp(255*sh,0,255)|0},${clamp(123*sh,0,255)|0})`);
+          gr.addColorStop(0.18, `rgb(${clamp(185*sh,0,255)|0},${clamp(24*sh,0,255)|0},${clamp(92*sh,0,255)|0})`);
+          gr.addColorStop(0.65, `rgb(${clamp(255*sh,0,255)|0},${clamp(85*sh,0,255)|0},${clamp(155*sh,0,255)|0})`);
+          gr.addColorStop(1.00, '#ffffff');
+          g.fillStyle = gr;
+          g.fill();
+
+          g.strokeStyle = '#ffffff';
+          g.lineWidth = Math.max(2, R * 0.02);
+          g.stroke();
+          g.restore();
+        });
+        g.restore();
+      }
+
+      function paintCore(g, f) {
+        g.save();
+        g.translate(f.x, f.y);
+        g.rotate(f.rot);
+        g.scale(f.tx, f.ty);
+        const R = f.r;
+
+        for (let k = 0; k < 6; k++) {
+          const a = f.sDir + ((k - 2.5) / 2.5) * f.sSpr;
+          const l = R * 0.48;
+          const tx = Math.cos(a) * l, ty = Math.sin(a) * l;
+          g.strokeStyle = '#eaff7b'; g.lineWidth = Math.max(2, R * 0.018);
+          g.beginPath(); g.moveTo(0, 0); g.quadraticCurveTo(tx * 0.5, ty * 0.5 - 8, tx, ty); g.stroke();
+          g.fillStyle = '#ffd54f';
+          g.beginPath(); g.arc(tx, ty, Math.max(3, R * 0.032), 0, Math.PI * 2); g.fill();
+        }
+        g.fillStyle = '#ffffff';
+        g.beginPath(); g.arc(0, 0, Math.max(4, R * 0.06), 0, Math.PI * 2); g.fill();
+        g.restore();
+      }
+
+      function init() {
+        const r = cv.getBoundingClientRect();
+        W = Math.max(1, Math.floor(r.width || innerWidth || 800));
+        H = Math.max(1, Math.floor(r.height || innerHeight || 600));
+        dpr = Math.min(devicePixelRatio || 1, 2);
+        sDpr = clamp(Math.min(devicePixelRatio || 1, 1024 / Math.max(W, H)), 1, 1.15);
+        cv.width = Math.floor(W * dpr);
+        cv.height = Math.floor(H * dpr);
+        cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        ready = false; queue = []; digits = []; shoots = []; lilies = []; pollen = []; sparks = []; waves = [];
+        const port = H >= W, c0 = W * 0.5;
+        const sc = (port ? Math.min(W / 380, H / 750) : Math.min(W / 760, H / 680)) * 1.18;
+
+        const defs = [
+          { id: 0, x: c0+W*.04, y: H*.19, r: 114*sc, rot: -.52, tx: .96, ty: .80, ph: .25, sw: 15, sDir: -.35, sSpr: .55 },
+          { id: 1, x: c0-W*.17, y: H*.36, r: 134*sc, rot: -.15, tx: .98, ty: .94, ph: 1.15, sw: 17, sDir: -.95, sSpr: .72 },
+          { id: 2, x: c0+W*.14, y: H*.43, r: 130*sc, rot: .12, tx: .95, ty: .96, ph: 2.05, sw: 16, sDir: -.45, sSpr: .65 },
+          { id: 3, x: c0+W*.11, y: H*.72, r: 146*sc, rot: .08, tx: .98, ty: .98, ph: 2.95, sw: 14, sDir: -.30, sSpr: .68 }
+        ].map(f => ({
+          ...f, b: 0, bv: 0, pu: 0,
+          pt: [0, 1, 2, 3, 4, 5].map(i => ({
+            ang: -2.3 + i * 1.02 + f.id * 0.2,
+            len: 0.92 + (i % 3) * 0.08,
+            wid: 0.34,
+            curl: i % 2 ? 0.16 : -0.16,
+            inn: Boolean(i % 2),
+            sh: 0.92 + (i % 3) * 0.06
+          }))
+        }));
+
+        for (let s = 0; s < 4; s++) {
+          queue.push(() => {
+            const c = document.createElement('canvas'); c.width = W; c.height = H;
+            paintShoot(c.getContext('2d'), defs, c0, sc, s);
+            shoots[s] = { img: bakeBinary(c, W, H, 0, 0, { leaf: 1, n: 3 - s }, true), sch: S_SCH[s] };
+          });
+        }
+
+        defs.forEach((f, i) => {
+          const pad = Math.max(16, Math.ceil(f.r * 1.35)), box = pad * 2, lf = { ...f, x: pad, y: pad };
+          const obj = { m: f, sch: L_SCH[f.id], box, half: pad, dx: 0, dy: 0, ang: 0, cx: f.x, cy: f.y, al: 0, out: null, inn: null, cor: null };
+          lilies[i] = obj;
+          queue.push(() => {
+            const c = document.createElement('canvas'); c.width = c.height = box;
+            paintPetals(c.getContext('2d'), lf, false);
+            obj.out = bakeBinary(c, box, box, f.x - pad, f.y - pad, { leaf: 0, n: f.id }, true);
+          });
+          queue.push(() => {
+            const c = document.createElement('canvas'); c.width = c.height = box;
+            paintPetals(c.getContext('2d'), lf, true);
+            obj.inn = bakeBinary(c, box, box, f.x - pad, f.y - pad, { leaf: 0, n: f.id }, true);
+          });
+          queue.push(() => {
+            const c = document.createElement('canvas'); c.width = c.height = box;
+            paintCore(c.getContext('2d'), lf);
+            obj.cor = bakeBinary(c, box, box, f.x - pad, f.y - pad, { leaf: 0, n: f.id }, false);
+          });
+        });
+
+        for (let i = 0; i < 24; i++) {
+          pollen.push({
+            x: Math.random() * W, y: Math.random() * H,
+            bit: Math.random() < 0.5 ? '0' : '1',
+            sp: 8 + Math.random() * 9, ph: Math.random() * Math.PI * 2, gd: Math.random() < 0.55
+          });
+        }
+      }
+
+      function addSp(x, y, n, sc = 1, col = 'pink') {
+        for (let i = 0; i < n; i++) {
+          const a = Math.random() * Math.PI * 2, v = (16 + Math.random() * 38) * sc;
+          sparks.push({ x, y, vx: Math.cos(a)*v, vy: Math.sin(a)*v - 10, bit: Math.random()<.5?'0':'1', a: 0.9, col });
+        }
+        if (sparks.length > 100) sparks.splice(0, sparks.length - 100);
+      }
+
+      function pulse(x, y, rS = 0.45) {
+        const mr = Math.min(W, H) * rS;
+        waves.push({ x, y, r: 4, mr, a: 0.85, gd: false }, { x, y, r: 2, mr: mr * 0.7, a: 0.7, gd: true });
+        addSp(x, y, 14, 1.2, 'pink');
+        lilies.forEach(l => {
+          const d = Math.hypot(x - l.cx, y - l.cy);
+          if (d < l.m.r * 1.4) l.m.bv += (1 - d / (l.m.r * 1.4)) * 1.2;
+        });
+      }
+
+      cv.addEventListener('pointerdown', e => {
+        const r = cv.getBoundingClientRect();
+        ptr.x = e.clientX - r.left; ptr.y = e.clientY - r.top;
+        ptr.active = true; ptr.t = performance.now();
+        pulse(ptr.x, ptr.y);
+      }, { passive: true });
+
+      cv.addEventListener('pointermove', e => {
+        const r = cv.getBoundingClientRect();
+        const nx = e.clientX - r.left, ny = e.clientY - r.top;
+        ptr.vx = (nx - ptr.x) * 14; ptr.vy = (ny - ptr.y) * 14;
+        ptr.x = nx; ptr.y = ny; ptr.active = true; ptr.t = performance.now();
+        if (Math.hypot(ptr.vx, ptr.vy) > 16) addSp(nx, ny, 2, 0.7, 'pink');
+      }, { passive: true });
+
+      window.addEventListener('pointerup', () => { ptr.active = false; }, { passive: true });
+      window.addEventListener('resize', init);
+
+      function loop(now) {
+        cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        cx.fillStyle = '#000';
+        cx.fillRect(0, 0, W, H);
+
+        if (!ready) {
+          if (queue.length) {
+            for (let k = 0; k < 2 && queue.length; k++) queue.shift()();
+          } else {
+            ready = true; t0 = lt = performance.now();
+          }
+          requestAnimationFrame(loop);
+          return;
+        }
+
+        const dt = clamp((now - lt) / 1000, 0.002, 0.033);
+        lt = now;
+        const t = now * 0.001, el = (now - t0) * 0.001;
+        const wind = Math.sin(t * 1.15) + Math.sin(t * 2.35 + 0.8) * 0.45;
+        const sx = wind * 8, sy = Math.cos(t * 1.85) * 1.8, sa = wind * 0.018;
+
+        for (const s of shoots) {
+          if (!s || !s.img) continue;
+          const [a, b, bot, top] = s.sch;
+          const p = easeIO(clamp((el - a) / (b - a), 0, 1));
+          if (p <= 0.002) continue;
+          const cy = H * bot - (H * bot - H * top) * p;
+          cx.save(); cx.translate(W * 0.5 + sx, H * 0.96 + sy); cx.rotate(sa);
+          if (p < 1) { cx.beginPath(); cx.rect(-W * 0.65, cy - H * 0.96, W * 1.3, H * 1.25); cx.clip(); }
+          cx.globalAlpha = Math.min(1, p * 1.15);
+          cx.drawImage(s.img, -W * 0.5, -H * 0.96, W, H);
+          cx.restore();
+        }
+
+        for (const l of lilies) {
+          if (!l) continue;
+          const m = l.m, [a, b] = l.sch;
+          m.bv += -m.b * 38 * dt; m.bv *= Math.pow(0.06, dt); m.b += m.bv * dt;
+
+          // Left-right sway + 3D front-back depth motion
+          l.dx = (wind * 0.68 + Math.sin(t * 1.85 + m.ph) * 0.65) * m.sw;
+          l.dy = Math.sin(t * 1.65 + m.ph) * m.sw * 0.42;
+          l.ang = Math.sin(t * 1.55 + m.ph) * 0.052;
+          const zDepth = Math.sin(t * 1.45 + m.ph);
+          const pitch = Math.sin(t * 1.75 + m.ph) * 0.11 + zDepth * 0.07;
+          const yaw = Math.cos(t * 1.50 + m.ph) * 0.09;
+          const zScale = 1 + zDepth * 0.095;
+
+          const raw = clamp((el - a) / (b - a), 0, 1);
+          if (raw <= 0.002) { l.al = 0; continue; }
+
+          const oP = easeB(clamp(raw / 0.62, 0, 1));
+          const iP = easeB(clamp((raw - 0.24) / 0.60, 0, 1));
+          const cP = easeO(clamp((raw - 0.48) / 0.52, 0, 1));
+          const oA = Math.min(1, easeO(clamp(raw / 0.35, 0, 1)) * 1.15);
+
+          const fx = m.x + l.dx, fy = m.y + l.dy + zDepth * 6, bm = (1 + m.b * 0.08) * zScale;
+          l.cx = fx; l.cy = fy; l.al = oA;
+          if (raw > 0.42 && !m.pu) { m.pu = 1; pulse(fx, fy, m.id === 3 ? 0.42 : 0.30); }
+
+          const draw3D = (spr, sc, al, px, py, shX, shY, sqX, sqY) => {
+            if (!spr || al <= 0.005) return;
+            cx.save(); cx.globalAlpha = al; cx.translate(fx + px, fy + py); cx.rotate(l.ang);
+            cx.transform(sc * sqX, shY, shX, sc * sqY, 0, 0);
+            cx.drawImage(spr, -l.half, -l.half, l.box, l.box);
+            cx.restore();
+          };
+
+          draw3D(l.out, (0.18 + 0.82 * oP) * bm, oA, 0, 0, yaw * 0.45, pitch * 0.50, 1 - Math.abs(yaw) * 0.45, 1 - pitch * 0.78);
+          draw3D(l.inn, (0.16 + 0.84 * iP) * bm * (1 + zDepth * 0.04), Math.min(1, easeO(clamp((raw - 0.24) / 0.35, 0, 1)) * 1.15), yaw * 14, pitch * 16 + zDepth * 4, yaw * 0.35, pitch * 0.40, 1 - Math.abs(yaw) * 0.35, 1 - pitch * 0.62);
+          draw3D(l.cor, (0.25 + 0.75 * cP) * bm * (1 + zDepth * 0.07), Math.min(1, cP * 1.2), yaw * 26, pitch * 28 + zDepth * 8, 0, 0, 1, 1);
+
+          if (cP > 0.15) {
+            const gr = m.r * 0.85 * cP * zScale;
+            cx.save(); cx.globalCompositeOperation = 'lighter'; cx.globalAlpha = cP * 0.6;
+            cx.drawImage(glowSprite, fx + yaw * 26 - gr, fy + pitch * 28 - gr, gr * 2, gr * 2);
+            cx.restore();
+          }
+        }
+
+        const inf = ptr.active ? 1 : Math.max(0, 1 - (now - ptr.t) * 0.002);
+        const rad = Math.min(W, H) * 0.20;
+        cx.font = `900 ${Math.max(6, Math.round(Math.min(W, H) * 0.017))}px ${FONT}`;
+        cx.textAlign = 'center'; cx.textBaseline = 'middle';
+
+        for (const d of digits) {
+          const l = lilies[d.n];
+          const tx = d.ox + (d.leaf ? sx * 0.65 : (l ? l.dx * 0.85 : 0));
+          const ty = d.oy + (d.leaf ? sy * 0.65 : (l ? l.dy * 0.85 : 0));
+          if (inf > 0.01 && ptr.x > -1e3) {
+            const dx = d.x - ptr.x, dy = d.y - ptr.y, ds = Math.hypot(dx, dy);
+            if (ds < rad && ds > 0.01) {
+              d.move = true;
+              const f = Math.pow(1 - ds / rad, 1.4) * inf;
+              d.vx += ((dx / ds) * 520 - (dy / ds) * 300 + ptr.vx * 1.6) * f * dt;
+              d.vy += ((dy / ds) * 520 + (dx / ds) * 300 + ptr.vy * 1.6) * f * dt;
+            }
+          }
+          if (!d.move) continue;
+          d.vx = (d.vx + (tx - d.x) * 26 * dt) * Math.pow(0.032, dt);
+          d.vy = (d.vy + (ty - d.y) * 26 * dt) * Math.pow(0.032, dt);
+          d.x += d.vx * dt; d.y += d.vy * dt;
+          if (Math.hypot(d.x - tx, d.y - ty) < 0.7 && Math.hypot(d.vx, d.vy) < 2) { d.move = false; continue; }
+          cx.fillStyle = `rgb(${d.r},${d.g},${d.b})`;
+          cx.fillText(d.bit, d.x, d.y);
+        }
+
+        for (let i = waves.length - 1; i >= 0; i--) {
+          const w = waves[i]; w.r += 250 * dt; w.a *= Math.pow(0.09, dt);
+          if (w.r >= w.mr || w.a < 0.02) { waves.splice(i, 1); continue; }
+          cx.strokeStyle = w.gd ? `rgba(255,224,102,${(w.a * 0.65).toFixed(3)})` : `rgba(255,179,214,${(w.a * 0.65).toFixed(3)})`;
+          cx.lineWidth = 1.3; cx.beginPath(); cx.arc(w.x, w.y, w.r, 0, Math.PI * 2); cx.stroke();
+        }
+
+        const fd = Math.min(1, el / 1.5);
+        for (const         p of pollen) {
+          p.y -= p.sp * dt; p.x += Math.sin(t + p.ph) * 12 * dt;
+          if (p.y < -10) { p.y = H + 10; p.x = Math.random() * W; }
+          const a = (0.35 + 0.25 * Math.sin(t * 2.2 + p.ph)) * fd;
+          cx.fillStyle = p.gd ? `rgba(255,224,102,${a.toFixed(3)})` : `rgba(255,179,214,${a.toFixed(3)})`;
+          cx.fillText(p.bit, p.x, p.y);
+        }
+
+        for (let i = sparks.length - 1; i >= 0; i--) {
+          const s = sparks[i]; s.x += s.vx * dt; s.y += s.vy * dt; s.a -= 1.2 * dt;
+          if (s.a <= 0.02) { sparks.splice(i, 1); continue; }
+          cx.fillStyle = s.col === 'gold' ? `rgba(255,224,102,${s.a.toFixed(3)})` : `rgba(255,230,242,${s.a.toFixed(3)})`;
+          cx.fillText(s.bit, s.x, s.y);
+        }
+
+        requestAnimationFrame(loop);
+      }
+
+      init();
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>
