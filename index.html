@@ -1,0 +1,1682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Luminous 60fps 3D Micro-Binary 4-Lily Cascade</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background-color: #000000;
+      overflow: hidden;
+      touch-action: none;
+      font-family: 'JetBrains Mono', 'Fira Code', 'Courier New', Courier, monospace;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      background-color: #000000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+
+  <script>
+    (function () {
+      const canvas = document.getElementById('canvas');
+      const ctx = canvas.getContext('2d', { alpha: false });
+
+      let width = 360;
+      let height = 640;
+      let displayDpr = 1;
+      let spriteDpr = 1;
+
+      // 4 interleaved bottom-to-top shoot sprites & 4 lilies (outer, inner, core sprites)
+      let shootLayers = [];
+      let flowerLayers = [];
+      let throatGlowSprite = null;
+
+      // Offscreen micro-glyph stamp cache
+      const glyphAtlasCache = new Map();
+      let cachedAtlasFontPx = 0;
+      let cachedAtlasDpr = 0;
+
+      // Spatial-hashed interactive digit pool for localized pointer vortex
+      let interactiveDigits = [];
+      let spatialBuckets = [];
+      let bucketCols = 1;
+      let bucketRows = 1;
+      const BUCKET_SIZE = 44;
+
+      // Ambient motes + sparks + shockwaves
+      let motes = [];
+      let sparks = [];
+      let shockwaves = [];
+
+      // Interleaved 8-Step Bottom-to-Top Shoot -> Lily Petals Schedule (13.2s total):
+      // Step 1 (0.0s - 1.5s): shoot_0 (Bottom shoot base & lower leaves)
+      // Step 2 (1.5s - 3.6s): flower_3 (Bottom Hero Lily: outer petals -> inner petals -> core)
+      // Step 3 (3.6s - 4.8s): shoot_1 (Lower-mid shoot & right leaf)
+      // Step 4 (4.8s - 6.8s): flower_2 (Middle-Right Lily: outer petals -> inner petals -> core)
+      // Step 5 (6.8s - 8.0s): shoot_2 (Mid-upper shoot & left leaves/bud)
+      // Step 6 (8.0s - 10.0s): flower_1 (Upper-Left Lily: outer petals -> inner petals -> core)
+      // Step 7 (10.0s - 11.2s): shoot_3 (Top crown shoot & upper-right green bud)
+      // Step 8 (11.2s - 13.2s): flower_0 (Top Crown Lily: outer petals -> inner petals -> core)
+      const SHOOT_SCHEDULE = [
+        { start: 0.0, end: 1.5, clipBottom: 1.00, clipTop: 0.56 },
+        { start: 3.6, end: 4.8, clipBottom: 0.64, clipTop: 0.36 },
+        { start: 6.8, end: 8.0, clipBottom: 0.44, clipTop: 0.16 },
+        { start: 10.0, end: 11.2, clipBottom: 0.24, clipTop: 0.00 }
+      ];
+
+      const FLOWER_SCHEDULE = {
+        3: { start: 1.5, end: 3.6 },
+        2: { start: 4.8, end: 6.8 },
+        1: { start: 8.0, end: 10.0 },
+        0: { start: 11.2, end: 13.2 }
+      };
+
+      let revealStartTime = null;
+      let isReadyToAnimate = false;
+      let settleFramesRemaining = 2;
+      let lastTime = 0;
+
+      // Incremental baking queue so mobile main-thread never stalls on startup
+      let bakeQueue = [];
+      let isBakeInitialized = false;
+
+      // Unified Pointer State (never restarts or resets the animation)
+      const pointer = {
+        x: -9999,
+        y: -9999,
+        prevX: -9999,
+        prevY: -9999,
+        vx: 0,
+        vy: 0,
+        active: false,
+        lastActiveTime: 0
+      };
+
+      const FONT_FAMILY = "'JetBrains Mono', 'Fira Code', 'Courier New', Courier, monospace";
+
+      function rgb(r, g, b, a = 1) {
+        const cr = Math.max(0, Math.min(255, Math.round(r)));
+        const cg = Math.max(0, Math.min(255, Math.round(g)));
+        const cb = Math.max(0, Math.min(255, Math.round(b)));
+        return a >= 0.999 ? `rgb(${cr},${cg},${cb})` : `rgba(${cr},${cg},${cb},${a.toFixed(3)})`;
+      }
+
+      function easeInOutCubic(x) {
+        return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+      }
+
+      function easeOutCubic(x) {
+        return 1 - Math.pow(1 - x, 3);
+      }
+
+      function easeOutBackSoft(x) {
+        const c1 = 0.68;
+        const c3 = c1 + 1;
+        return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+      }
+
+      function getMicroGlyphStamp(bit, r, g, b, fontPx, targetDpr) {
+        if (cachedAtlasFontPx !== fontPx || cachedAtlasDpr !== targetDpr) {
+          glyphAtlasCache.clear();
+          cachedAtlasFontPx = fontPx;
+          cachedAtlasDpr = targetDpr;
+        }
+
+        const qr = (r >> 2) << 2;
+        const qg = (g >> 2) << 2;
+        const qb = (b >> 2) << 2;
+        const key = `${bit}_${qr}_${qg}_${qb}`;
+
+        let stamp = glyphAtlasCache.get(key);
+        if (stamp) return stamp;
+
+        const logicalBox = Math.ceil(fontPx * 1.44);
+        const physBox = Math.max(8, Math.ceil(logicalBox * targetDpr));
+
+        const gCanvas = document.createElement('canvas');
+        gCanvas.width = physBox;
+        gCanvas.height = physBox;
+        const gCtx = gCanvas.getContext('2d');
+        gCtx.scale(targetDpr, targetDpr);
+
+        gCtx.font = `900 ${fontPx}px ${FONT_FAMILY}`;
+        gCtx.textAlign = 'center';
+        gCtx.textBaseline = 'middle';
+        gCtx.fillStyle = `rgb(${qr},${qg},${qb})`;
+
+        const half = logicalBox * 0.5;
+        gCtx.fillText(bit, half, half);
+        gCtx.fillText(bit, half + 0.30, half);
+
+        stamp = {
+          canvas: gCanvas,
+          logicalBox: logicalBox,
+          halfBox: half
+        };
+        glyphAtlasCache.set(key, stamp);
+        return stamp;
+      }
+
+      function buildThroatGlowSprite() {
+        const size = 160;
+        const gCanvas = document.createElement('canvas');
+        gCanvas.width = size;
+        gCanvas.height = size;
+        const gCtx = gCanvas.getContext('2d');
+        const c = size * 0.5;
+
+        const grad = gCtx.createRadialGradient(c, c, 2, c, c, c);
+        grad.addColorStop(0.00, 'rgba(234, 255, 123, 0.58)');
+        grad.addColorStop(0.28, 'rgba(255, 224, 102, 0.35)');
+        grad.addColorStop(0.62, 'rgba(255, 71, 148, 0.16)');
+        grad.addColorStop(1.00, 'rgba(0, 0, 0, 0)');
+
+        gCtx.fillStyle = grad;
+        gCtx.fillRect(0, 0, size, size);
+        throatGlowSprite = gCanvas;
+      }
+
+      function warmUpGpuTextures() {
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, width, height);
+
+        ctx.save();
+        ctx.globalAlpha = 0.02;
+        for (let s = 0; s < shootLayers.length; s++) {
+          if (shootLayers[s] && shootLayers[s].canvas) {
+            ctx.drawImage(shootLayers[s].canvas, s * 32, 96, 32, 32);
+          }
+        }
+        for (let i = 0; i < flowerLayers.length; i++) {
+          const fl = flowerLayers[i];
+          if (fl.outerSprite) ctx.drawImage(fl.outerSprite, i * 32, 0, 32, 32);
+          if (fl.innerSprite) ctx.drawImage(fl.innerSprite, i * 32, 32, 32, 32);
+          if (fl.coreSprite) ctx.drawImage(fl.coreSprite, i * 32, 64, 32, 32);
+        }
+        if (throatGlowSprite) {
+          ctx.drawImage(throatGlowSprite, 128, 0, 32, 32);
+        }
+        ctx.restore();
+
+        try {
+          ctx.getImageData(0, 0, 1, 1);
+        } catch (e) {}
+
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, width, height);
+      }
+
+      function measureViewport(forceRebuild) {
+        const rect = canvas.getBoundingClientRect();
+        const w = rect.width || window.innerWidth || document.documentElement.clientWidth || 360;
+        const h = rect.height || window.innerHeight || document.documentElement.clientHeight || 640;
+
+        displayDpr = Math.min(window.devicePixelRatio || 1, 2.0);
+        const maxDim = Math.max(w, h);
+        const dimCap = maxDim > 0 ? Math.min(1.20, 1080 / maxDim) : 1.15;
+        spriteDpr = Math.max(1.0, Math.min(window.devicePixelRatio || 1.15, dimCap));
+
+        const nextW = Math.max(1, Math.floor(w));
+        const nextH = Math.max(1, Math.floor(h));
+
+        if (forceRebuild || nextW !== width || nextH !== height || !isBakeInitialized) {
+          width = nextW;
+          height = nextH;
+          canvas.width = Math.floor(width * displayDpr);
+          canvas.height = Math.floor(height * displayDpr);
+          ctx.setTransform(displayDpr, 0, 0, displayDpr, 0, 0);
+
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, width, height);
+
+          if (!throatGlowSprite) buildThroatGlowSprite();
+          prepareBakeQueue();
+          buildMotes();
+          isBakeInitialized = true;
+        }
+      }
+
+      function bakePureBinarySprite(srcCanvas, w, h, offsetX, offsetY, meta, registerInteractive) {
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = Math.ceil(w * spriteDpr);
+        outCanvas.height = Math.ceil(h * spriteDpr);
+        const oCtx = outCanvas.getContext('2d');
+        oCtx.setTransform(spriteDpr, 0, 0, spriteDpr, 0, 0);
+        oCtx.clearRect(0, 0, w, h);
+
+        const sCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+        const imgData = sCtx.getImageData(0, 0, w, h).data;
+
+        const minDim = Math.min(width, height);
+        const scaleFactor = Math.max(0.88, Math.min(1.12, minDim / 390));
+        const cellW = 3.50 * scaleFactor;
+        const cellH = 4.15 * scaleFactor;
+        const fontPx = Number((6.35 * scaleFactor).toFixed(2));
+
+        const cols = Math.floor(w / cellW);
+        const rows = Math.floor(h / cellH);
+        const startX = (w - cols * cellW) * 0.5;
+        const startY = (h - rows * cellH) * 0.5;
+
+        const taps = [
+          [0, 0],
+          [-0.85, 0], [0.85, 0],
+          [0, -0.85], [0, 0.85]
+        ];
+
+        function stampCell(cx, cy, rIdx, cIdx, passId) {
+          if (cx < 1 || cx >= w - 1 || cy < 1 || cy >= h - 1) return;
+
+          let bestR = 0, bestG = 0, bestB = 0, bestLum = 0;
+          let minSpotLum = 255, spotR = 0, spotG = 0, spotB = 0;
+          let activeTaps = 0;
+
+          for (let t = 0; t < taps.length; t++) {
+            const sx = Math.max(0, Math.min(w - 1, Math.round(cx + taps[t][0])));
+            const sy = Math.max(0, Math.min(h - 1, Math.round(cy + taps[t][1])));
+            const idx = (sy * w + sx) * 4;
+            const a = imgData[idx + 3];
+            if (a < 22) continue;
+
+            const pr = imgData[idx];
+            const pg = imgData[idx + 1];
+            const pb = imgData[idx + 2];
+            const lum = pr * 0.299 + pg * 0.587 + pb * 0.114;
+
+            if (lum > 14) activeTaps++;
+
+            if (lum > bestLum) {
+              bestLum = lum;
+              bestR = pr;
+              bestG = pg;
+              bestB = pb;
+            }
+            if (lum > 12 && lum < minSpotLum) {
+              minSpotLum = lum;
+              spotR = pr;
+              spotG = pg;
+              spotB = pb;
+            }
+          }
+
+          if (passId === 1 && activeTaps < 4) return;
+          if (bestLum <= 14) return;
+
+          let finalR = bestR;
+          let finalG = bestG;
+          let finalB = bestB;
+
+          if (bestLum > 72 && minSpotLum < 56 && spotR > spotG * 1.35) {
+            finalR = spotR;
+            finalG = spotG;
+            finalB = spotB;
+          }
+
+          const bit = ((rIdx + cIdx + passId) & 1) === 0 ? '0' : '1';
+          const stamp = getMicroGlyphStamp(bit, finalR, finalG, finalB, fontPx, spriteDpr);
+          oCtx.drawImage(
+            stamp.canvas,
+            cx - stamp.halfBox,
+            cy - stamp.halfBox,
+            stamp.logicalBox,
+            stamp.logicalBox
+          );
+
+          if (registerInteractive && passId === 0 && ((rIdx * 3 + cIdx) % 3) === 0) {
+            const worldX = offsetX + cx;
+            const worldY = offsetY + cy;
+            interactiveDigits.push({
+              ox: worldX,
+              oy: worldY,
+              x: worldX,
+              y: worldY,
+              vx: 0,
+              vy: 0,
+              r: finalR,
+              g: finalG,
+              b: finalB,
+              bit: bit,
+              isLeaf: meta.isLeaf,
+              shootIndex: meta.shootIndex !== undefined ? meta.shootIndex : -1,
+              nodeIndex: meta.nodeIndex,
+              subLayer: meta.subLayer || 'outer',
+              activeOffset: false
+            });
+          }
+        }
+
+        for (let r = 0; r < rows; r++) {
+          const cy = startY + (r + 0.5) * cellH;
+          for (let c = 0; c < cols; c++) {
+            const cx = startX + (c + 0.5) * cellW;
+            stampCell(cx, cy, r, c, 0);
+          }
+        }
+
+        for (let r = 0; r < rows - 1; r++) {
+          const cy = startY + (r + 1.0) * cellH;
+          for (let c = 0; c < cols - 1; c++) {
+            const cx = startX + (c + 1.0) * cellW;
+            stampCell(cx, cy, r, c, 1);
+          }
+        }
+
+        return {
+          canvas: outCanvas,
+          w: w,
+          h: h
+        };
+      }
+      function prepareBakeQueue() {
+        interactiveDigits = [];
+        flowerLayers = [];
+        shootLayers = [];
+        bakeQueue = [];
+
+        const isPortrait = height >= width;
+        const cx = width * 0.50;
+        const scale = isPortrait
+          ? Math.min(width / 380, height / 750) * 1.18
+          : Math.min(width / 760, height / 680) * 1.20;
+
+        const flowers = [
+          // Top Crown Lily (id: 0 -> Step 8)
+          {
+            id: 0,
+            x: cx + (isPortrait ? width * 0.04 : height * 0.04),
+            y: height * 0.19,
+            radius: 114 * scale,
+            rot: -0.52,
+            tiltX: 0.96,
+            tiltY: 0.80,
+            phase: 0.25,
+            swayAmp: 15.5,
+            bounce: 0,
+            bounceVel: 0,
+            pulseTriggered: false,
+            petals: [
+              { ang: -2.35, len: 0.95, wid: 0.34, curl: -0.18, ruffle: 1.0, isInner: false, shade: 0.96 },
+              { ang: -1.42, len: 0.92, wid: 0.32, curl: 0.14,  ruffle: 0.9, isInner: true,  shade: 0.90 },
+              { ang: -0.45, len: 0.94, wid: 0.34, curl: 0.22,  ruffle: 1.1, isInner: false, shade: 1.00 },
+              { ang: 0.35,  len: 0.86, wid: 0.31, curl: 0.25,  ruffle: 1.3, isInner: true,  shade: 0.86 },
+              { ang: 1.25,  len: 1.04, wid: 0.32, curl: -0.24, ruffle: 1.4, isInner: false, shade: 1.05 },
+              { ang: 2.38,  len: 0.98, wid: 0.35, curl: -0.16, ruffle: 1.3, isInner: true,  shade: 0.94 }
+            ],
+            stamenSpread: 0.55,
+            stamenDir: -0.35,
+            pollenDust: 0.55
+          },
+          // Upper-Left Lily (id: 1 -> Step 6)
+          {
+            id: 1,
+            x: cx - (isPortrait ? width * 0.17 : height * 0.16),
+            y: height * 0.36,
+            radius: 134 * scale,
+            rot: -0.15,
+            tiltX: 0.98,
+            tiltY: 0.94,
+            phase: 1.15,
+            swayAmp: 17.5,
+            bounce: 0,
+            bounceVel: 0,
+            pulseTriggered: false,
+            petals: [
+              { ang: -2.92, len: 1.06, wid: 0.36, curl: -0.14, ruffle: 1.0, isInner: false, shade: 1.06 },
+              { ang: -1.96, len: 0.98, wid: 0.32, curl: -0.16, ruffle: 1.1, isInner: true,  shade: 0.96 },
+              { ang: -0.96, len: 1.02, wid: 0.35, curl: 0.12,  ruffle: 1.2, isInner: false, shade: 1.02 },
+              { ang: -0.05, len: 0.88, wid: 0.33, curl: 0.18,  ruffle: 1.1, isInner: true,  shade: 0.84 },
+              { ang: 1.02,  len: 0.96, wid: 0.34, curl: 0.16,  ruffle: 1.1, isInner: false, shade: 0.98 },
+              { ang: 2.15,  len: 1.05, wid: 0.32, curl: -0.22, ruffle: 1.2, isInner: true,  shade: 1.00 }
+            ],
+            stamenSpread: 0.72,
+            stamenDir: -0.95,
+            pollenDust: 0.65
+          },
+          // Middle-Right Lily (id: 2 -> Step 4)
+          {
+            id: 2,
+            x: cx + (isPortrait ? width * 0.14 : height * 0.13),
+            y: height * 0.43,
+            radius: 130 * scale,
+            rot: 0.12,
+            tiltX: 0.95,
+            tiltY: 0.96,
+            phase: 2.05,
+            swayAmp: 16.5,
+            bounce: 0,
+            bounceVel: 0,
+            pulseTriggered: false,
+            petals: [
+              { ang: -1.95, len: 0.98, wid: 0.34, curl: -0.20, ruffle: 1.4, isInner: false, shade: 1.00 },
+              { ang: -0.98, len: 0.96, wid: 0.35, curl: 0.15,  ruffle: 1.1, isInner: true,  shade: 0.94 },
+              { ang: -0.10, len: 0.92, wid: 0.31, curl: 0.18,  ruffle: 1.0, isInner: false, shade: 0.88 },
+              { ang: 0.62,  len: 1.08, wid: 0.33, curl: 0.22,  ruffle: 1.2, isInner: true,  shade: 1.02 },
+              { ang: 1.54,  len: 1.12, wid: 0.28, curl: -0.12, ruffle: 1.7, isInner: false, shade: 1.08 },
+              { ang: 2.68,  len: 0.96, wid: 0.34, curl: -0.18, ruffle: 1.3, isInner: true,  shade: 0.98 }
+            ],
+            stamenSpread: 0.65,
+            stamenDir: -0.45,
+            pollenDust: 0.70
+          },
+          // Bottom Hero Foreground Lily (id: 3 -> Step 2)
+          {
+            id: 3,
+            x: cx + (isPortrait ? width * 0.11 : height * 0.10),
+            y: height * 0.72,
+            radius: 146 * scale,
+            rot: 0.08,
+            tiltX: 0.98,
+            tiltY: 0.98,
+            phase: 2.95,
+            swayAmp: 13.8,
+            bounce: 0,
+            bounceVel: 0,
+            pulseTriggered: false,
+            petals: [
+              { ang: -2.18, len: 1.00, wid: 0.37, curl: -0.14, ruffle: 1.2, isInner: false, shade: 1.06 },
+              { ang: -1.48, len: 0.86, wid: 0.29, curl: 0.12,  ruffle: 1.3, isInner: true,  shade: 0.88 },
+              { ang: -0.52, len: 1.06, wid: 0.36, curl: 0.16,  ruffle: 1.1, isInner: false, shade: 1.04 },
+              { ang: 0.36,  len: 0.94, wid: 0.32, curl: 0.20,  ruffle: 1.2, isInner: true,  shade: 0.92 },
+              { ang: 1.48,  len: 1.16, wid: 0.35, curl: -0.14, ruffle: 1.1, isInner: false, shade: 1.10 },
+              { ang: 2.52,  len: 0.98, wid: 0.34, curl: -0.22, ruffle: 1.4, isInner: true,  shade: 0.98 }
+            ],
+            stamenSpread: 0.68,
+            stamenDir: -0.30,
+            pollenDust: 1.00
+          }
+        ];
+
+        // Queue 4 bottom-to-top shoot segments (1 baked per frame -> zero startup freeze)
+        for (let sIdx = 0; sIdx < 4; sIdx++) {
+          bakeQueue.push(() => {
+            const shootSrc = document.createElement('canvas');
+            shootSrc.width = width;
+            shootSrc.height = height;
+            const shCtx = shootSrc.getContext('2d');
+            shCtx.clearRect(0, 0, width, height);
+            paintShootSegment(shCtx, flowers, cx, scale, sIdx);
+
+            const bakedShoot = bakePureBinarySprite(
+              shootSrc,
+              width,
+              height,
+              0,
+              0,
+              { isLeaf: true, shootIndex: sIdx, nodeIndex: 3 - sIdx, subLayer: 'shoot' },
+              true
+            );
+
+            shootLayers[sIdx] = {
+              canvas: bakedShoot.canvas,
+              w: width,
+              h: height,
+              schedule: SHOOT_SCHEDULE[sIdx],
+              lastSparkProgress: 0
+            };
+          });
+        }
+
+        // Queue each of the 4 Lilies (Outer Petals, Inner Petals, Stamen Core)
+        flowers.forEach((f, fIdx) => {
+          const pad = Math.ceil(f.radius * 1.38);
+          const boxSize = pad * 2;
+          const localFlower = { ...f, x: pad, y: pad };
+
+          const layerObj = {
+            meta: f,
+            schedule: FLOWER_SCHEDULE[f.id],
+            outerSprite: null,
+            innerSprite: null,
+            coreSprite: null,
+            boxSize: boxSize,
+            halfBox: pad,
+            dx: 0,
+            dy: 0,
+            rockAngle: 0,
+            currentX: f.x,
+            currentY: f.y,
+            currentScale: 1,
+            currentAlpha: 0
+          };
+          flowerLayers[fIdx] = layerObj;
+
+          bakeQueue.push(() => {
+            const outerSrc = document.createElement('canvas');
+            outerSrc.width = boxSize;
+            outerSrc.height = boxSize;
+            paintLilyPetalsSubset(outerSrc.getContext('2d'), localFlower, false);
+            layerObj.outerSprite = bakePureBinarySprite(
+              outerSrc,
+              boxSize,
+              boxSize,
+              f.x - pad,
+              f.y - pad,
+              { isLeaf: false, nodeIndex: f.id, subLayer: 'outer' },
+              true
+            ).canvas;
+          });
+
+          bakeQueue.push(() => {
+            const innerSrc = document.createElement('canvas');
+            innerSrc.width = boxSize;
+            innerSrc.height = boxSize;
+            paintLilyPetalsSubset(innerSrc.getContext('2d'), localFlower, true);
+            layerObj.innerSprite = bakePureBinarySprite(
+              innerSrc,
+              boxSize,
+              boxSize,
+              f.x - pad,
+              f.y - pad,
+              { isLeaf: false, nodeIndex: f.id, subLayer: 'inner' },
+              true
+            ).canvas;
+          });
+
+          bakeQueue.push(() => {
+            const coreSrc = document.createElement('canvas');
+            coreSrc.width = boxSize;
+            coreSrc.height = boxSize;
+            paintLilyStamenCore(coreSrc.getContext('2d'), localFlower);
+            layerObj.coreSprite = bakePureBinarySprite(
+              coreSrc,
+              boxSize,
+              boxSize,
+              f.x - pad,
+              f.y - pad,
+              { isLeaf: false, nodeIndex: f.id, subLayer: 'core' },
+              false
+            ).canvas;
+          });
+        });
+
+        // Final queue task: index spatial buckets & warm up GPU textures
+        bakeQueue.push(() => {
+          bucketCols = Math.max(1, Math.ceil(width / BUCKET_SIZE));
+          bucketRows = Math.max(1, Math.ceil(height / BUCKET_SIZE));
+          spatialBuckets = Array.from({ length: bucketCols * bucketRows }, () => []);
+
+          for (let i = 0; i < interactiveDigits.length; i++) {
+            const d = interactiveDigits[i];
+            const bx = Math.max(0, Math.min(bucketCols - 1, Math.floor(d.ox / BUCKET_SIZE)));
+            const by = Math.max(0, Math.min(bucketRows - 1, Math.floor(d.oy / BUCKET_SIZE)));
+            spatialBuckets[by * bucketCols + bx].push(d);
+          }
+          warmUpGpuTextures();
+        });
+      }
+
+      /**
+       * Paints a single shoot segment (segmentIndex 0..3 from bottom to top) so each shoot
+       * grows smoothly before its corresponding lily blooms.
+       */
+      function paintShootSegment(ctx2d, flowers, cx, scale, segmentIndex) {
+        const fTop = flowers[0];
+        const fLeft = flowers[1];
+        const fMid = flowers[2];
+        const fBot = flowers[3];
+
+        // Main right-side spine & left-side spine
+        const mainSpine = [
+          { x: cx + 18 * scale, y: height * 0.99 },
+          { x: fBot.x - 6 * scale, y: fBot.y + 30 * scale },
+          { x: fMid.x - 16 * scale, y: fMid.y + 18 * scale },
+          { x: fTop.x + 26 * scale, y: fTop.y - 78 * scale }
+        ];
+        const leftSpine = [
+          { x: cx - 4 * scale, y: height * 0.96 },
+          { x: fBot.x - 42 * scale, y: fBot.y - 45 * scale },
+          { x: fLeft.x + 12 * scale, y: fLeft.y + 10 * scale },
+          { x: fLeft.x - 36 * scale, y: fLeft.y - 122 * scale }
+        ];
+
+        function drawSpineSlice(pts, t0, t1, wBase, wTip) {
+          const steps = 22;
+          const samples = [];
+          for (let i = 0; i <= steps; i++) {
+            const t = t0 + (t1 - t0) * (i / steps);
+            const pt = evalCatmullRom(pts, t);
+            const r = (wBase * (1 - t) + wTip * t) * 0.5;
+            samples.push({ x: pt.x, y: pt.y, r });
+          }
+
+          for (let i = 0; i < steps; i++) {
+            const a = samples[i];
+            const b = samples[i + 1];
+
+            ctx2d.strokeStyle = '#185430';
+            ctx2d.lineWidth = a.r * 2.22;
+            ctx2d.lineCap = 'round';
+            ctx2d.beginPath();
+            ctx2d.moveTo(a.x, a.y);
+            ctx2d.lineTo(b.x, b.y);
+            ctx2d.stroke();
+
+            ctx2d.strokeStyle = '#38a864';
+            ctx2d.lineWidth = a.r * 1.56;
+            ctx2d.beginPath();
+            ctx2d.moveTo(a.x - a.r * 0.12, a.y);
+            ctx2d.lineTo(b.x - b.r * 0.12, b.y);
+            ctx2d.stroke();
+
+            ctx2d.strokeStyle = '#b5f0a8';
+            ctx2d.lineWidth = Math.max(1.7, a.r * 0.58);
+            ctx2d.beginPath();
+            ctx2d.moveTo(a.x - a.r * 0.28, a.y);
+            ctx2d.lineTo(b.x - b.r * 0.28, b.y);
+            ctx2d.stroke();
+          }
+        }
+
+        function drawLeaf(lf) {
+          const grad = ctx2d.createLinearGradient(lf.startX, lf.startY, lf.tipX, lf.tipY);
+          grad.addColorStop(0.00, '#185430');
+          grad.addColorStop(0.32, '#257a47');
+          grad.addColorStop(0.68, '#38a864');
+          grad.addColorStop(1.00, '#63d48c');
+
+          ctx2d.fillStyle = grad;
+          ctx2d.beginPath();
+          ctx2d.moveTo(lf.startX, lf.startY);
+          ctx2d.quadraticCurveTo(lf.ctrlX, lf.ctrlY - lf.halfW, lf.tipX, lf.tipY);
+          ctx2d.quadraticCurveTo(lf.ctrlX, lf.ctrlY + lf.halfW, lf.startX, lf.startY);
+          ctx2d.closePath();
+          ctx2d.fill();
+
+          ctx2d.strokeStyle = 'rgba(24, 84, 48, 0.50)';
+          ctx2d.lineWidth = Math.max(1.0, 1.2 * scale);
+          ctx2d.beginPath();
+          ctx2d.moveTo(lf.startX, lf.startY);
+          ctx2d.quadraticCurveTo(lf.ctrlX, lf.ctrlY - lf.halfW * 0.45, lf.tipX, lf.tipY);
+          ctx2d.moveTo(lf.startX, lf.startY);
+          ctx2d.quadraticCurveTo(lf.ctrlX, lf.ctrlY + lf.halfW * 0.45, lf.tipX, lf.tipY);
+          ctx2d.stroke();
+
+          ctx2d.strokeStyle = '#b5f0a8';
+          ctx2d.lineWidth = Math.max(1.8, 2.4 * scale);
+          ctx2d.beginPath();
+          ctx2d.moveTo(lf.startX, lf.startY);
+          ctx2d.quadraticCurveTo(lf.ctrlX, lf.ctrlY, lf.tipX, lf.tipY);
+          ctx2d.stroke();
+        }
+
+        function drawBud(bd) {
+          ctx2d.save();
+          ctx2d.translate(bd.baseX, bd.baseY);
+          ctx2d.rotate(bd.angle);
+
+          const steps = 28;
+          const topPts = [];
+          const botPts = [];
+
+          for (let s = 0; s <= steps; s++) {
+            const u = s / steps;
+            const env = Math.sin(Math.pow(u, 0.72) * Math.PI);
+            const spineY = Math.pow(u, 1.9) * bd.length * bd.curve;
+            const x = u * bd.length;
+            topPts.push({ x, y: spineY + bd.maxHalfW * env, spineY });
+            botPts.push({ x, y: spineY - bd.maxHalfW * env, spineY });
+          }
+
+          ctx2d.beginPath();
+          ctx2d.moveTo(0, 0);
+          for (let s = 1; s <= steps; s++) ctx2d.lineTo(topPts[s].x, topPts[s].y);
+          for (let s = steps - 1; s >= 1; s--) ctx2d.lineTo(botPts[s].x, botPts[s].y);
+          ctx2d.closePath();
+
+          const bGrad = ctx2d.createLinearGradient(0, -bd.maxHalfW, bd.length, bd.maxHalfW);
+          bGrad.addColorStop(0.00, '#257a47');
+          bGrad.addColorStop(0.36, '#38a864');
+          bGrad.addColorStop(0.72, '#63d48c');
+          bGrad.addColorStop(1.00, '#b5f0a8');
+          ctx2d.fillStyle = bGrad;
+          ctx2d.fill();
+
+          ctx2d.strokeStyle = '#185430';
+          ctx2d.lineWidth = Math.max(1.4, 1.7 * scale);
+          ctx2d.beginPath();
+          ctx2d.moveTo(bd.length * 0.08, 0);
+          for (let s = 2; s <= steps; s += 2) {
+            ctx2d.lineTo(topPts[s].x, topPts[s].spineY);
+          }
+          ctx2d.stroke();
+
+          ctx2d.strokeStyle = '#b5f0a8';
+          ctx2d.lineWidth = Math.max(1.3, 1.6 * scale);
+          ctx2d.beginPath();
+          ctx2d.moveTo(bd.length * 0.14, -bd.maxHalfW * 0.25);
+          for (let s = 2; s <= steps - 2; s += 2) {
+            ctx2d.lineTo(
+              topPts[s].x,
+              topPts[s].spineY - bd.maxHalfW * 0.28 * Math.sin((s / steps) * Math.PI)
+            );
+          }
+          ctx2d.stroke();
+          ctx2d.restore();
+        }
+
+        if (segmentIndex === 0) {
+          // Step 1: Bottom shoot base & lower leaves around Bottom Hero Lily
+          drawSpineSlice(mainSpine, 0.0, 0.36, 13.0 * scale, 5.8 * scale);
+          drawSpineSlice(leftSpine, 0.0, 0.32, 10.2 * scale, 5.0 * scale);
+          drawSpineSlice(
+            [
+              { x: fBot.x - 14 * scale, y: fBot.y + 68 * scale },
+              { x: fBot.x - 4 * scale, y: fBot.y + 24 * scale },
+              { x: fBot.x, y: fBot.y }
+            ],
+            0.0,
+            1.0,
+            9.5 * scale,
+            7.0 * scale
+          );
+
+          drawLeaf({
+            startX: fBot.x - 24 * scale,
+            startY: fBot.y + 18 * scale,
+            ctrlX: fBot.x - 98 * scale,
+            ctrlY: fBot.y - 24 * scale,
+            tipX: fBot.x - 168 * scale,
+            tipY: fBot.y - 12 * scale,
+            halfW: 20.5 * scale
+          });
+          drawLeaf({
+            startX: fBot.x - 16 * scale,
+            startY: fBot.y + 38 * scale,
+            ctrlX: fBot.x - 86 * scale,
+            ctrlY: fBot.y + 24 * scale,
+            tipX: fBot.x - 154 * scale,
+            tipY: fBot.y + 54 * scale,
+            halfW: 18.5 * scale
+          });
+          drawLeaf({
+            startX: fBot.x + 8 * scale,
+            startY: fBot.y + 52 * scale,
+            ctrlX: fBot.x + 76 * scale,
+            ctrlY: fBot.y + 72 * scale,
+            tipX: fBot.x + 134 * scale,
+            tipY: fBot.y + 112 * scale,
+            halfW: 17.5 * scale
+          });
+        } else if (segmentIndex === 1) {
+          // Step 3: Lower-mid shoot & right leaf leading to Middle-Right Lily
+          drawSpineSlice(mainSpine, 0.33, 0.68, 13.0 * scale, 5.8 * scale);
+          drawSpineSlice(
+            [
+              { x: fMid.x - 24 * scale, y: fMid.y + 52 * scale },
+              { x: fMid.x - 10 * scale, y: fMid.y + 18 * scale },
+              { x: fMid.x, y: fMid.y }
+            ],
+            0.0,
+            1.0,
+            8.8 * scale,
+            6.4 * scale
+          );
+
+          drawLeaf({
+            startX: fMid.x + 18 * scale,
+            startY: fMid.y - 12 * scale,
+            ctrlX: fMid.x + 88 * scale,
+            ctrlY: fMid.y - 44 * scale,
+            tipX: fMid.x + 150 * scale,
+            tipY: fMid.y - 36 * scale,
+            halfW: 18.5 * scale
+          });
+        } else if (segmentIndex === 2) {
+          // Step 5: Mid-upper left shoot, left leaf & upper-left green bud leading to Upper-Left Lily
+          drawSpineSlice(leftSpine, 0.29, 1.0, 10.2 * scale, 5.0 * scale);
+
+          drawLeaf({
+            startX: fLeft.x - 8 * scale,
+            startY: fLeft.y + 42 * scale,
+            ctrlX: fLeft.x - 84 * scale,
+            ctrlY: fLeft.y + 54 * scale,
+            tipX: fLeft.x - 146 * scale,
+            tipY: fLeft.y + 84 * scale,
+            halfW: 18.5 * scale
+          });
+
+          drawBud({
+            baseX: fLeft.x - 32 * scale,
+            baseY: fLeft.y - 108 * scale,
+            angle: -1.78,
+            length: 70 * scale,
+            maxHalfW: 12.8 * scale,
+            curve: -0.15
+          });
+        } else if (segmentIndex === 3) {
+          // Step 7: Top crown shoot, crown leaf & upper-right green bud leading to Top Crown Lily
+          drawSpineSlice(mainSpine, 0.65, 1.0, 13.0 * scale, 5.8 * scale);
+
+          drawLeaf({
+            startX: fTop.x - 14 * scale,
+            startY: fTop.y - 12 * scale,
+            ctrlX: fTop.x - 78 * scale,
+            ctrlY: fTop.y - 52 * scale,
+            tipX: fTop.x - 136 * scale,
+            tipY: fTop.y - 48 * scale,
+            halfW: 16.5 * scale
+          });
+
+          drawBud({
+            baseX: fTop.x + 24 * scale,
+            baseY: fTop.y - 66 * scale,
+            angle: -1.34,
+            length: 78 * scale,
+            maxHalfW: 14.5 * scale,
+            curve: 0.14
+          });
+        }
+      }
+
+      function evalCatmullRom(pts, t) {
+        const n = pts.length - 1;
+        const scaled = t * n;
+        const idx = Math.min(n - 1, Math.floor(scaled));
+        const u = scaled - idx;
+
+        const p0 = pts[Math.max(0, idx - 1)];
+        const p1 = pts[idx];
+        const p2 = pts[Math.min(n, idx + 1)];
+        const p3 = pts[Math.min(n, idx + 2)];
+
+        const u2 = u * u;
+        const u3 = u2 * u;
+
+        const x =
+          0.5 *
+          (2 * p1.x +
+            (-p0.x + p2.x) * u +
+            (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * u2 +
+            (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * u3);
+        const y =
+          0.5 *
+          (2 * p1.y +
+            (-p0.y + p2.y) * u +
+            (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * u2 +
+            (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * u3);
+        return { x, y };
+      }
+
+      function paintLilyPetalsSubset(ctx2d, f, isInnerTarget) {
+        ctx2d.save();
+        ctx2d.translate(f.x, f.y);
+        ctx2d.rotate(f.rot);
+        ctx2d.scale(f.tiltX, f.tiltY);
+
+        const R = f.radius;
+
+        f.petals.forEach((p, origIdx) => {
+          if (p.isInner !== isInnerTarget) return;
+
+          const pLen = R * p.len;
+          const pMaxHalfW = R * p.wid;
+          const shade = p.shade;
+
+          ctx2d.save();
+          ctx2d.rotate(p.ang);
+
+          const steps = 40;
+          const topPts = [];
+          const botPts = [];
+
+          for (let s = 0; s <= steps; s++) {
+            const u = s / steps;
+            const env = Math.pow(Math.sin(Math.pow(u, 0.70) * Math.PI), 0.66);
+            const waveFreq = 5.5 + (origIdx % 2) * 1.5;
+            const ruffleAmp = 0.088 * p.ruffle * Math.sin(u * Math.PI);
+            const waveTop = 1 + Math.sin(u * Math.PI * waveFreq + origIdx * 1.3) * ruffleAmp;
+            const waveBot = 1 + Math.cos(u * Math.PI * waveFreq + origIdx * 0.9) * ruffleAmp;
+
+            const spineY = Math.pow(u, 2.15) * pLen * p.curl;
+            const x = u * pLen;
+
+            topPts.push({ x, y: spineY + pMaxHalfW * env * waveTop, u, spineY });
+            botPts.push({ x, y: spineY - pMaxHalfW * env * waveBot, u, spineY });
+          }
+
+          if (p.isInner) {
+            ctx2d.save();
+            ctx2d.fillStyle = 'rgba(61, 3, 25, 0.48)';
+            ctx2d.beginPath();
+            ctx2d.moveTo(0, 3);
+            for (let s = 1; s <= steps; s++) ctx2d.lineTo(topPts[s].x, topPts[s].y + 4.5);
+            for (let s = steps - 1; s >= 1; s--) ctx2d.lineTo(botPts[s].x, botPts[s].y + 4.5);
+            ctx2d.closePath();
+            ctx2d.fill();
+            ctx2d.restore();
+          }
+
+          ctx2d.beginPath();
+          ctx2d.moveTo(0, 0);
+          for (let s = 1; s <= steps; s++) {
+            ctx2d.lineTo(topPts[s].x, topPts[s].y);
+          }
+          for (let s = steps - 1; s >= 1; s--) {
+            ctx2d.lineTo(botPts[s].x, botPts[s].y);
+          }
+          ctx2d.closePath();
+
+          const grad = ctx2d.createLinearGradient(0, 0, pLen, 0);
+          grad.addColorStop(0.00, rgb(234 * shade, 255 * shade, 123 * shade));
+          grad.addColorStop(0.14, rgb(168 * shade, 20 * shade, 82 * shade));
+          grad.addColorStop(0.36, rgb(224 * shade, 36 * shade, 115 * shade));
+          grad.addColorStop(0.58, rgb(255 * shade, 71 * shade, 148 * shade));
+          grad.addColorStop(0.78, rgb(255 * shade, 122 * shade, 181 * shade));
+          grad.addColorStop(0.91, rgb(255 * shade, 179 * shade, 214 * shade));
+          grad.addColorStop(1.00, '#ffffff');
+
+          ctx2d.fillStyle = grad;
+          ctx2d.fill();
+
+          ctx2d.save();
+          ctx2d.clip();
+
+          const cupGrad = ctx2d.createLinearGradient(0, -pMaxHalfW, 0, pMaxHalfW);
+          cupGrad.addColorStop(0.00, 'rgba(255, 255, 255, 0.42)');
+          cupGrad.addColorStop(0.28, 'rgba(122, 13, 59, 0.30)');
+          cupGrad.addColorStop(0.50, 'rgba(255, 179, 214, 0.36)');
+          cupGrad.addColorStop(0.75, 'rgba(122, 13, 59, 0.36)');
+          cupGrad.addColorStop(1.00, 'rgba(255, 230, 242, 0.38)');
+          ctx2d.fillStyle = cupGrad;
+          ctx2d.fillRect(0, -pMaxHalfW * 1.4, pLen * 1.05, pMaxHalfW * 2.8);
+
+          for (let v = -4; v <= 4; v++) {
+            const vRatio = v / 4.4;
+            ctx2d.strokeStyle =
+              v === 0 ? 'rgba(122, 13, 59, 0.65)' : 'rgba(122, 13, 59, 0.25)';
+            ctx2d.lineWidth = v === 0 ? Math.max(1.9, R * 0.016) : Math.max(0.9, R * 0.007);
+            ctx2d.beginPath();
+            ctx2d.moveTo(pLen * 0.12, 0);
+            for (let s = 2; s <= steps; s += 2) {
+              const pt = topPts[s];
+              const env = Math.pow(Math.sin(Math.pow(pt.u, 0.70) * Math.PI), 0.66);
+              ctx2d.lineTo(pt.x, pt.spineY + vRatio * pMaxHalfW * env);
+            }
+            ctx2d.stroke();
+          }
+
+          const spotCount = 42;
+          for (let sp = 0; sp < spotCount; sp++) {
+            const su = 0.16 + ((sp * 43 + origIdx * 19) % 54) / 100;
+            const sv = (((sp * 67 + origIdx * 29) % 100) / 50 - 1) * 0.65;
+            const env = Math.pow(Math.sin(Math.pow(su, 0.70) * Math.PI), 0.66);
+            const sx = su * pLen;
+            const sy = Math.pow(su, 2.15) * pLen * p.curl + sv * pMaxHalfW * env;
+            const rad = Math.max(1.1, R * (0.010 + (sp % 3) * 0.0038));
+
+            ctx2d.fillStyle = '#3d0319';
+            ctx2d.beginPath();
+            ctx2d.ellipse(sx, sy, rad * 1.40, rad * 0.85, p.curl * 0.5, 0, Math.PI * 2);
+            ctx2d.fill();
+          }
+
+          if (f.pollenDust > 0.4 && (origIdx === 0 || origIdx === 2 || origIdx === 5)) {
+            const dustX = pLen * 0.34;
+            const dustY = Math.pow(0.34, 2.15) * pLen * p.curl - pMaxHalfW * 0.12;
+            const dustGrad = ctx2d.createRadialGradient(
+              dustX,
+              dustY,
+              1,
+              dustX,
+              dustY,
+              pMaxHalfW * 0.66
+            );
+            dustGrad.addColorStop(0.0, `rgba(255, 224, 102, ${(0.88 * f.pollenDust).toFixed(2)})`);
+            dustGrad.addColorStop(0.55, `rgba(255, 170, 0, ${(0.52 * f.pollenDust).toFixed(2)})`);
+            dustGrad.addColorStop(1.0, 'rgba(255, 170, 0, 0)');
+            ctx2d.fillStyle = dustGrad;
+            ctx2d.beginPath();
+            ctx2d.arc(dustX, dustY, pMaxHalfW * 0.66, 0, Math.PI * 2);
+            ctx2d.fill();
+          }
+
+          ctx2d.restore();
+
+          ctx2d.strokeStyle = '#ffffff';
+          ctx2d.lineWidth = Math.max(2.3, R * 0.022);
+          ctx2d.lineJoin = 'round';
+          ctx2d.beginPath();
+          ctx2d.moveTo(topPts[3].x, topPts[3].y);
+          for (let s = 4; s <= steps; s++) {
+            ctx2d.lineTo(topPts[s].x, topPts[s].y);
+          }
+          for (let s = steps - 1; s >= 4; s--) {
+            ctx2d.lineTo(botPts[s].x, botPts[s].y);
+          }
+          ctx2d.stroke();
+
+          ctx2d.restore();
+        });
+
+        ctx2d.restore();
+      }
+
+      function paintLilyStamenCore(ctx2d, f) {
+        ctx2d.save();
+        ctx2d.translate(f.x, f.y);
+        ctx2d.rotate(f.rot);
+        ctx2d.scale(f.tiltX, f.tiltY);
+
+        const R = f.radius;
+
+        const throatGrad = ctx2d.createRadialGradient(0, 0, 1, 0, 0, R * 0.24);
+        throatGrad.addColorStop(0.0, '#eaff7b');
+        throatGrad.addColorStop(0.55, '#c8f754');
+        throatGrad.addColorStop(1.0, 'rgba(200, 247, 84, 0)');
+        ctx2d.fillStyle = throatGrad;
+        ctx2d.beginPath();
+        ctx2d.arc(0, 0, R * 0.24, 0, Math.PI * 2);
+        ctx2d.fill();
+
+        for (let k = 0; k < 6; k++) {
+          const offset = ((k - 2.5) / 2.5) * f.stamenSpread;
+          const sAngle = f.stamenDir + offset;
+          const sLen = R * (0.45 + (k % 2) * 0.06);
+          const bend = offset * 0.28;
+
+          const cpX = Math.cos(sAngle + bend) * sLen * 0.56;
+          const cpY = Math.sin(sAngle + bend) * sLen * 0.56;
+          const tipX = Math.cos(sAngle) * sLen;
+          const tipY = Math.sin(sAngle) * sLen;
+
+          ctx2d.strokeStyle = '#eaff7b';
+          ctx2d.lineWidth = Math.max(2.1, R * 0.018);
+          ctx2d.beginPath();
+          ctx2d.moveTo(0, 0);
+          ctx2d.quadraticCurveTo(cpX, cpY, tipX, tipY);
+          ctx2d.stroke();
+
+          ctx2d.save();
+          ctx2d.translate(tipX, tipY);
+          ctx2d.rotate(sAngle + 0.85);
+          const aGrad = ctx2d.createLinearGradient(-R * 0.090, 0, R * 0.090, 0);
+          aGrad.addColorStop(0.0, '#ffaa00');
+          aGrad.addColorStop(0.5, '#ffe066');
+          aGrad.addColorStop(1.0, '#ffd54f');
+          ctx2d.fillStyle = aGrad;
+          ctx2d.beginPath();
+          ctx2d.ellipse(0, 0, R * 0.090, R * 0.031, 0, 0, Math.PI * 2);
+          ctx2d.fill();
+          ctx2d.restore();
+        }
+
+        const pAngle = f.stamenDir - 0.14;
+        const pLen = R * 0.57;
+        const pTipX = Math.cos(pAngle) * pLen;
+        const pTipY = Math.sin(pAngle) * pLen;
+        ctx2d.strokeStyle = '#d8ff9e';
+        ctx2d.lineWidth = Math.max(2.5, R * 0.022);
+        ctx2d.beginPath();
+        ctx2d.moveTo(0, 0);
+        ctx2d.quadraticCurveTo(pTipX * 0.55, pTipY * 0.45, pTipX, pTipY);
+        ctx2d.stroke();
+
+        ctx2d.fillStyle = '#ffffff';
+        ctx2d.beginPath();
+        ctx2d.arc(pTipX, pTipY, Math.max(3.4, R * 0.036), 0, Math.PI * 2);
+        ctx2d.fill();
+
+        ctx2d.restore();
+      }
+
+      function buildMotes() {
+        motes = [];
+        sparks = [];
+        const count = Math.min(34, Math.max(20, Math.floor((width * height) / 18000)));
+        for (let i = 0; i < count; i++) {
+          motes.push({
+            x: Math.random() * width,
+            y: Math.random() * height,
+            bit: Math.random() < 0.5 ? '0' : '1',
+            speedY: 6 + Math.random() * 10,
+            driftAmp: 14 + Math.random() * 18,
+            driftFreq: 0.6 + Math.random() * 1.0,
+            phase: Math.random() * Math.PI * 2,
+            isGold: Math.random() < 0.45,
+            alpha: 0.30 + Math.random() * 0.38
+          });
+        }
+      }
+
+      function spawnSparks(x, y, count, speedScale = 1, upwardBias = 0, paletteType = 'pink') {
+        for (let i = 0; i < count; i++) {
+          const ang = Math.random() * Math.PI * 2;
+          const spd = (14 + Math.random() * 44) * speedScale;
+          sparks.push({
+            x: x + (Math.random() - 0.5) * 10,
+            y: y + (Math.random() - 0.5) * 10,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd - upwardBias,
+            bit: Math.random() < 0.5 ? '0' : '1',
+            alpha: 0.95,
+            decay: 0.85 + Math.random() * 0.75,
+            isGold: Math.random() < 0.45,
+            paletteType: paletteType
+          });
+        }
+        if (sparks.length > 130) {
+          sparks.splice(0, sparks.length - 130);
+        }
+      }
+
+      function triggerShockwave(x, y, maxRScale = 0.50) {
+        const maxR = Math.min(width, height) * maxRScale;
+        shockwaves.push(
+          { x, y, radius: 4, maxRadius: maxR, alpha: 0.90, isGold: false, width: 1.6 },
+          { x, y, radius: 2, maxRadius: maxR * 0.72, alpha: 0.75, isGold: true, width: 1.1 }
+        );
+        spawnSparks(x, y, 20, 1.30, 14, 'pink');
+
+        for (let i = 0; i < flowerLayers.length; i++) {
+          const fl = flowerLayers[i];
+          const dist = Math.hypot(x - fl.currentX, y - fl.currentY);
+          if (dist < fl.meta.radius * 1.45) {
+            const impulse = (1 - dist / (fl.meta.radius * 1.45)) * 1.35;
+            fl.meta.bounceVel += impulse;
+          }
+        }
+      }
+
+      function getCanvasPos(clientX, clientY) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: clientX - rect.left,
+          y: clientY - rect.top
+        };
+      }
+
+      function onPointerDown(e) {
+        const now = performance.now();
+        const pos = getCanvasPos(e.clientX, e.clientY);
+
+        pointer.x = pos.x;
+        pointer.y = pos.y;
+        pointer.prevX = pos.x;
+        pointer.prevY = pos.y;
+        pointer.vx = 0;
+        pointer.vy = 0;
+        pointer.active = true;
+        pointer.lastActiveTime = now;
+
+        triggerShockwave(pos.x, pos.y);
+      }
+
+      function onPointerMove(e) {
+        const pos = getCanvasPos(e.clientX, e.clientY);
+        if (pointer.x < -1000) {
+          pointer.prevX = pos.x;
+          pointer.prevY = pos.y;
+        } else {
+          pointer.prevX = pointer.x;
+          pointer.prevY = pointer.y;
+        }
+        pointer.x = pos.x;
+        pointer.y = pos.y;
+        pointer.vx = (pointer.x - pointer.prevX) * 15;
+        pointer.vy = (pointer.y - pointer.prevY) * 15;
+        pointer.active = true;
+        pointer.lastActiveTime = performance.now();
+
+        if (Math.hypot(pointer.vx, pointer.vy) > 14) {
+          spawnSparks(pos.x, pos.y, 2, 0.70, 10, 'pink');
+        }
+      }
+
+      function onPointerUp() {
+        pointer.active = false;
+      }
+
+      canvas.addEventListener('pointerdown', onPointerDown, { passive: true });
+      canvas.addEventListener('pointermove', onPointerMove, { passive: true });
+      window.addEventListener('pointerup', onPointerUp, { passive: true });
+      window.addEventListener('pointercancel', onPointerUp, { passive: true });
+
+      window.addEventListener('resize', () => {
+        if (isReadyToAnimate) {
+          measureViewport(false);
+        }
+      });
+
+      function render(now) {
+        try {
+          // Process the incremental bake queue 1 step per frame on a pure black canvas
+          // so the browser never freezes and elapsed = 0.000s starts only after full GPU readiness.
+          if (!isReadyToAnimate) {
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, width, height);
+
+            if (!isBakeInitialized) {
+              measureViewport(true);
+            } else if (bakeQueue.length > 0) {
+              const job = bakeQueue.shift();
+              if (job) job();
+            } else if (settleFramesRemaining > 0) {
+              settleFramesRemaining--;
+            } else {
+              const readyNow = performance.now();
+              isReadyToAnimate = true;
+              lastTime = readyNow;
+              revealStartTime = readyNow;
+            }
+            requestAnimationFrame(render);
+            return;
+          }
+
+          const rawDt = (now - lastTime) / 1000;
+          const dt = Math.min(0.033, Math.max(0.002, rawDt));
+          lastTime = now;
+          const t = now * 0.001;
+
+          const elapsed = Math.max(0, (now - revealStartTime) / 1000);
+
+          const timeSincePointer = (now - pointer.lastActiveTime) * 0.001;
+          const pointerInfluence = pointer.active
+            ? 1.0
+            : Math.max(0, 1.0 - timeSincePointer * 2.0);
+
+          const pointerDecay = Math.pow(0.0002, dt);
+          pointer.vx *= pointerDecay;
+          pointer.vy *= pointerDecay;
+
+          // Pure #000000 black background
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, width, height);
+
+          // Multi-layered wind wave harmonics
+          const primaryBreeze = Math.sin(t * 1.15);
+          const secondaryWave = Math.sin(t * 2.35 + 0.8) * 0.45;
+          const gustSurge = Math.sin(t * 0.62 - 0.4) * 0.55;
+          const combinedWind = primaryBreeze + secondaryWave + gustSurge;
+
+          const stemSwayX = combinedWind * 8.5;
+          const stemSwayY = Math.cos(t * 1.85) * 1.8;
+          const stemAngle = combinedWind * 0.018;
+
+          // 1. Render the 4 Interleaved Bottom-to-Top Shoot Segments
+          for (let sIdx = 0; sIdx < shootLayers.length; sIdx++) {
+            const sl = shootLayers[sIdx];
+            const sch = sl.schedule;
+            const rawP = Math.max(0, Math.min(1, (elapsed - sch.start) / (sch.end - sch.start)));
+            if (rawP <= 0.002) continue;
+
+            const growP = easeInOutCubic(rawP);
+            const bandBottom = height * sch.clipBottom;
+            const bandTop = height * sch.clipTop;
+            const currentTopY = bandBottom - (bandBottom - bandTop) * growP;
+
+            ctx.save();
+            ctx.translate(width * 0.5 + stemSwayX, height * 0.96 + stemSwayY);
+            ctx.rotate(stemAngle);
+
+            if (rawP < 1.0) {
+              ctx.beginPath();
+              ctx.rect(
+                -width * 0.65,
+                currentTopY - height * 0.96,
+                width * 1.30,
+                height * 1.25
+              );
+              ctx.clip();
+
+              if (Math.random() < 0.55) {
+                const sparkX = width * 0.5 + stemSwayX + (Math.random() - 0.5) * (width * 0.32);
+                spawnSparks(sparkX, currentTopY, 1, 0.35, 14, 'green');
+              }
+            }
+
+            ctx.globalAlpha = Math.min(1, Math.pow(growP, 0.72) * 1.15);
+            ctx.drawImage(sl.canvas, -width * 0.5, -height * 0.96, width, height);
+            ctx.restore();
+          }
+
+          // 2. Render the 4 Lilies in Interleaved Bottom-to-Top Order (flower_3 -> flower_2 -> flower_1 -> flower_0)
+          //    Each lily blooms petal-by-petal: Outer Petals -> Inner Petals -> Stamen Core
+          for (let i = 0; i < flowerLayers.length; i++) {
+            const fl = flowerLayers[i];
+            const meta = fl.meta;
+            const sch = fl.schedule;
+
+            // Spring bounce physics
+            meta.bounceVel += -meta.bounce * 38.0 * dt;
+            meta.bounceVel *= Math.pow(0.06, dt);
+            meta.bounce += meta.bounceVel * dt;
+
+            // Phase-delayed wind sway & rocking
+            const localWave =
+              Math.sin(t * 1.85 + meta.phase) * 0.65 +
+              Math.cos(t * 2.95 + meta.phase * 1.35) * 0.35;
+            fl.dx = (combinedWind * 0.68 + localWave * 0.55) * meta.swayAmp;
+            fl.dy =
+              (Math.sin(t * 1.65 + meta.phase * 0.9) * 0.6 +
+                Math.cos(t * 2.75 + meta.phase) * 0.4) *
+              (meta.swayAmp * 0.42);
+            fl.rockAngle =
+              Math.sin(t * 1.55 + meta.phase) * 0.052 +
+              Math.cos(t * 2.60 + meta.phase * 1.2) * 0.024;
+
+            const rawBloom = Math.max(0, Math.min(1, (elapsed - sch.start) / (sch.end - sch.start)));
+            if (rawBloom <= 0.002) {
+              fl.currentAlpha = 0;
+              continue;
+            }
+
+            // Staggered petal-by-petal sub-stage progress within each flower's bloom window:
+            // - Outer Petals unfurl first (0.00 -> 0.62)
+            // - Inner Petals unfurl second (0.24 -> 0.84)
+            // - Stamen/Throat Core emerges third (0.48 -> 1.00)
+            const outerP = easeOutBackSoft(Math.max(0, Math.min(1, rawBloom / 0.62)));
+            const innerP = easeOutBackSoft(Math.max(0, Math.min(1, (rawBloom - 0.24) / 0.60)));
+            const coreP = easeOutCubic(Math.max(0, Math.min(1, (rawBloom - 0.48) / 0.52)));
+
+            const outerAlpha = Math.min(1, easeOutCubic(Math.max(0, Math.min(1, rawBloom / 0.35))) * 1.15);
+            const innerAlpha = Math.min(1, easeOutCubic(Math.max(0, Math.min(1, (rawBloom - 0.24) / 0.35))) * 1.15);
+            const coreAlpha = Math.min(1, coreP * 1.2);
+
+            const fx = meta.x + fl.dx;
+            const fy = meta.y + fl.dy;
+            const bounceMult = 1 + meta.bounce * 0.08;
+
+            fl.currentX = fx;
+            fl.currentY = fy;
+            fl.currentScale = (0.18 + 0.82 * outerP) * bounceMult;
+            fl.currentAlpha = outerAlpha;
+
+            if (rawBloom > 0.42 && !meta.pulseTriggered) {
+              meta.pulseTriggered = true;
+              triggerShockwave(fx, fy, meta.id === 3 ? 0.44 : 0.32);
+            }
+
+            // 3D Forward-Backward Petal Breathing, Foreshortening & Depth Parallax
+            const pitch3D =
+              Math.sin(t * 1.75 + meta.phase) * 0.075 +
+              Math.cos(t * 2.85 + meta.phase * 1.4) * 0.032;
+            const yaw3D =
+              Math.cos(t * 1.50 + meta.phase * 0.85) * 0.068 +
+              Math.sin(t * 2.55 + meta.phase) * 0.028;
+
+            const outerBreath = 1 + Math.sin(t * 1.95 + meta.phase) * 0.052;
+            const innerBreath = 1 + Math.sin(t * 1.95 + meta.phase + 0.85) * 0.064;
+
+            // (a) Outer Petals Layer
+            if (outerAlpha > 0.005) {
+              const oScale = (0.18 + 0.82 * outerP) * bounceMult;
+              const oSpin = (1 - Math.min(1, outerP)) * -0.18;
+              ctx.save();
+              ctx.globalAlpha = outerAlpha;
+              ctx.translate(fx, fy);
+              ctx.rotate(fl.rockAngle + oSpin);
+              ctx.transform(
+                oScale * outerBreath * (1 - Math.abs(yaw3D) * 0.55),
+                pitch3D * 0.48,
+                yaw3D * 0.44,
+                oScale * outerBreath * (1 - pitch3D * 0.72),
+                0,
+                0
+              );
+              ctx.drawImage(fl.outerSprite, -fl.halfBox, -fl.halfBox, fl.boxSize, fl.boxSize);
+              ctx.restore();
+            }
+
+            // (b) Inner Petals Layer
+            if (innerAlpha > 0.005) {
+              const iScale = (0.16 + 0.84 * innerP) * bounceMult;
+              const iSpin = (1 - Math.min(1, innerP)) * 0.16;
+              ctx.save();
+              ctx.globalAlpha = innerAlpha;
+              ctx.translate(fx + yaw3D * 14 * iScale, fy + pitch3D * 14 * iScale);
+              ctx.rotate(fl.rockAngle + iSpin + Math.sin(t * 2.1 + meta.phase) * 0.025);
+              ctx.transform(
+                iScale * innerBreath * (1 - Math.abs(yaw3D) * 0.42),
+                pitch3D * 0.36,
+                yaw3D * 0.32,
+                iScale * innerBreath * (1 - pitch3D * 0.56),
+                0,
+                0
+              );
+              ctx.drawImage(fl.innerSprite, -fl.halfBox, -fl.halfBox, fl.boxSize, fl.boxSize);
+              ctx.restore();
+            }
+
+            // (c) Throat, Pistil, Stamens & Anthers Core Layer
+            if (coreAlpha > 0.005) {
+              const cScale = (0.25 + 0.75 * coreP) * bounceMult * (1 + pitch3D * 0.38);
+              const coreParallaxX = fx + yaw3D * 28 * cScale;
+              const coreParallaxY = fy + pitch3D * 28 * cScale;
+
+              ctx.save();
+              ctx.globalAlpha = coreAlpha;
+              ctx.translate(coreParallaxX, coreParallaxY);
+              ctx.rotate(fl.rockAngle + Math.cos(t * 2.2 + meta.phase) * 0.032);
+              ctx.scale(cScale, cScale);
+              ctx.drawImage(fl.coreSprite, -fl.halfBox, -fl.halfBox, fl.boxSize, fl.boxSize);
+              ctx.restore();
+
+              if (throatGlowSprite && coreAlpha > 0.15) {
+                const glowRadius = meta.radius * 0.92 * cScale;
+                ctx.save();
+                ctx.globalCompositeOperation = 'lighter';
+                ctx.globalAlpha = coreAlpha * (0.68 + 0.14 * Math.sin(t * 2.4 + meta.phase));
+                ctx.drawImage(
+                  throatGlowSprite,
+                  coreParallaxX - glowRadius,
+                  coreParallaxY - glowRadius,
+                  glowRadius * 2,
+                  glowRadius * 2
+                );
+                ctx.restore();
+              }
+            }
+
+            // Trailing pink/gold '0' & '1' stardust sparkles along unfurling petals
+            if (rawBloom > 0.04 && rawBloom < 0.95 && Math.random() < 0.55) {
+              const spAng = Math.random() * Math.PI * 2;
+              const spR = meta.radius * fl.currentScale * (0.30 + 0.62 * rawBloom);
+              spawnSparks(
+                fx + Math.cos(spAng) * spR,
+                fy + Math.sin(spAng) * spR,
+                1,
+                0.45,
+                16,
+                Math.random() < 0.42 ? 'gold' : 'pink'
+              );
+            }
+          }
+
+          // 3. Localized Spatial-Hashed Magnetic Vortex Digits
+          const interactRadius = Math.min(width, height) * 0.22;
+          const interactRadSq = interactRadius * interactRadius;
+          const springK = 26.0;
+          const damping = Math.pow(0.032, dt);
+
+          if (pointerInfluence > 0.01 && pointer.x > -1000) {
+            const minBx = Math.max(0, Math.floor((pointer.x - interactRadius) / BUCKET_SIZE));
+            const maxBx = Math.min(bucketCols - 1, Math.floor((pointer.x + interactRadius) / BUCKET_SIZE));
+            const minBy = Math.max(0, Math.floor((pointer.y - interactRadius) / BUCKET_SIZE));
+            const maxBy = Math.min(bucketRows - 1, Math.floor((pointer.y + interactRadius) / BUCKET_SIZE));
+
+            for (let by = minBy; by <= maxBy; by++) {
+              const rowOffset = by * bucketCols;
+              for (let bx = minBx; bx <= maxBx; bx++) {
+                const bucket = spatialBuckets[rowOffset + bx];
+                for (let k = 0; k < bucket.length; k++) {
+                  const d = bucket[k];
+                  let isVisible = false;
+                  if (d.isLeaf && d.shootIndex >= 0) {
+                    const sl = shootLayers[d.shootIndex];
+                    isVisible = sl && elapsed > sl.schedule.start + 0.35;
+                  } else {
+                    const fl = flowerLayers[d.nodeIndex];
+                    isVisible = fl && fl.currentAlpha > 0.45;
+                  }
+                  if (!isVisible) continue;
+
+                  const fl = flowerLayers[d.nodeIndex];
+                  const baseX = d.ox + (d.isLeaf ? stemSwayX * 0.65 : (fl ? fl.dx * 0.85 : 0));
+                  const baseY = d.oy + (d.isLeaf ? stemSwayY * 0.65 : (fl ? fl.dy * 0.85 : 0));
+
+                  const dx = (d.activeOffset ? d.x : baseX) - pointer.x;
+                  const dy = (d.activeOffset ? d.y : baseY) - pointer.y;
+                  const distSq = dx * dx + dy * dy;
+
+                  if (distSq < interactRadSq && distSq > 0.001) {
+                    if (!d.activeOffset) {
+                      d.x = baseX;
+                      d.y = baseY;
+                      d.vx = 0;
+                      d.vy = 0;
+                      d.activeOffset = true;
+                    }
+                    const dist = Math.sqrt(distSq);
+                    const falloff = Math.pow(1 - dist / interactRadius, 1.45) * pointerInfluence;
+                    const nx = dx / dist;
+                    const ny = dy / dist;
+
+                    d.vx += (nx * 540 * falloff - ny * 320 * falloff + pointer.vx * 1.8 * falloff) * dt;
+                    d.vy += (ny * 540 * falloff + nx * 320 * falloff + pointer.vy * 1.8 * falloff) * dt;
+
+                    if (Math.random() < 0.28 * falloff) {
+                      d.bit = d.bit === '0' ? '1' : '0';
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          const vortexFontPx = Math.max(6, Math.round(Math.min(width, height) * 0.017));
+          ctx.font = `900 ${vortexFontPx}px ${FONT_FAMILY}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+
+          for (let i = 0; i < interactiveDigits.length; i++) {
+            const d = interactiveDigits[i];
+            if (!d.activeOffset) continue;
+
+            const fl = flowerLayers[d.nodeIndex];
+            const targetX = d.ox + (d.isLeaf ? stemSwayX * 0.65 : (fl ? fl.dx * 0.85 : 0));
+            const targetY = d.oy + (d.isLeaf ? stemSwayY * 0.65 : (fl ? fl.dy * 0.85 : 0));
+
+            const ax = (targetX - d.x) * springK;
+            const ay = (targetY - d.y) * springK;
+            d.vx = (d.vx + ax * dt) * damping;
+            d.vy = (d.vy + ay * dt) * damping;
+            d.x += d.vx * dt;
+            d.y += d.vy * dt;
+
+            const disp = Math.hypot(d.x - targetX, d.y - targetY);
+            if (disp < 0.6 && Math.hypot(d.vx, d.vy) < 2.0) {
+              d.activeOffset = false;
+              continue;
+            }
+
+            const glow = Math.min(1, disp / 26);
+            const tr = d.isLeaf ? 181 : 255;
+            const tg = d.isLeaf ? 240 : 255;
+            const tb = d.isLeaf ? 168 : 255;
+            ctx.fillStyle = rgb(
+              d.r + (tr - d.r) * glow * 0.90,
+              d.g + (tg - d.g) * glow * 0.88,
+              d.b + (tb - d.b) * glow * 0.85
+            );
+            ctx.fillText(d.bit, d.x, d.y);
+          }
+
+          // 4. Expanding Binary Shockwave Rings
+          for (let s = shockwaves.length - 1; s >= 0; s--) {
+            const sw = shockwaves[s];
+            sw.radius += 260 * dt;
+            sw.alpha *= Math.pow(0.09, dt);
+
+            if (sw.radius >= sw.maxRadius || sw.alpha < 0.02) {
+              shockwaves.splice(s, 1);
+              continue;
+            }
+
+            ctx.strokeStyle = sw.isGold
+              ? `rgba(255, 224, 102, ${(sw.alpha * 0.65).toFixed(3)})`
+              : `rgba(255, 179, 214, ${(sw.alpha * 0.65).toFixed(3)})`;
+            ctx.lineWidth = sw.width;
+            ctx.beginPath();
+            ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+
+          // 5. Floating '0' & '1' Pollen Motes & Stardust Sparkles
+          const moteFontPx = Math.max(6, Math.round(Math.min(width, height) * 0.017));
+          ctx.font = `700 ${moteFontPx}px ${FONT_FAMILY}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+
+          const moteFade = Math.min(1, elapsed / 1.5);
+          for (let m = 0; m < motes.length; m++) {
+            const mt = motes[m];
+            mt.y -= mt.speedY * dt;
+            mt.x += Math.sin(t * mt.driftFreq + mt.phase) * mt.driftAmp * dt;
+
+            if (mt.y < -12) {
+              mt.y = height + 12;
+              mt.x = Math.random() * width;
+            }
+
+            const pulse = 0.60 + 0.40 * Math.sin(t * 2.2 + mt.phase);
+            const alpha = mt.alpha * pulse * moteFade;
+            ctx.fillStyle = mt.isGold
+              ? `rgba(255, 224, 102, ${alpha.toFixed(3)})`
+              : `rgba(255, 179, 214, ${alpha.toFixed(3)})`;
+            ctx.fillText(mt.bit, mt.x, mt.y);
+          }
+
+          const sparkDrag = Math.pow(0.024, dt);
+          for (let k = sparks.length - 1; k >= 0; k--) {
+            const sp = sparks[k];
+            sp.x += sp.vx * dt;
+            sp.y += sp.vy * dt;
+            sp.vx *= sparkDrag;
+            sp.vy *= sparkDrag;
+            sp.alpha -= sp.decay * dt;
+
+            if (sp.alpha <= 0.02) {
+              sparks.splice(k, 1);
+              continue;
+            }
+
+            if (sp.paletteType === 'green') {
+              ctx.fillStyle = `rgba(181, 240, 168, ${sp.alpha.toFixed(3)})`;
+            } else if (sp.paletteType === 'gold' || sp.isGold) {
+              ctx.fillStyle = `rgba(255, 224, 102, ${sp.alpha.toFixed(3)})`;
+            } else {
+              ctx.fillStyle = `rgba(255, 230, 242, ${sp.alpha.toFixed(3)})`;
+            }
+            ctx.fillText(sp.bit, sp.x, sp.y);
+          }
+        } catch (err) {}
+
+        requestAnimationFrame(render);
+      }
+
+      window.onload = function () {
+        measureViewport(true);
+        requestAnimationFrame(render);
+      };
+    })();
+  </script>
+</body>
+</html>
